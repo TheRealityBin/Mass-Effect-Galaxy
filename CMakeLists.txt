@@ -1,0 +1,118 @@
+cmake_minimum_required(VERSION 3.20)
+project(megrecomp CXX C)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+# ---- runtime (what generated code links against) ---------------------------------
+add_library(megrt STATIC runtime/src/guest_mem.cpp)
+target_include_directories(megrt PUBLIC runtime/include)
+
+# ---- lifter ------------------------------------------------------------------------
+# The lifter runs on the build machine; a cross build (e.g. Linux -> Windows with MinGW) uses generated code from a native build
+# and skips it: -DMEGRECOMP_BUILD_LIFTER=OFF (the default when cross-compiling).
+if(CMAKE_CROSSCOMPILING)
+  option(MEGRECOMP_BUILD_LIFTER "build megrecomp-lift (needs Capstone)" OFF)
+else()
+  option(MEGRECOMP_BUILD_LIFTER "build megrecomp-lift (needs Capstone)" ON)
+endif()
+# Capstone: use -DCAPSTONE_ROOT=<dir with include/ and build/libcapstone.a>, else download it.
+if(NOT MEGRECOMP_BUILD_LIFTER)
+  # nothing: no Capstone, no lifter
+elseif(CAPSTONE_ROOT)
+  add_library(capstone STATIC IMPORTED)
+  find_library(CAPSTONE_LIB NAMES capstone libcapstone PATHS "${CAPSTONE_ROOT}/build" "${CAPSTONE_ROOT}/build/Release" "${CAPSTONE_ROOT}/lib" NO_DEFAULT_PATH)
+  set_target_properties(capstone PROPERTIES IMPORTED_LOCATION "${CAPSTONE_LIB}" INTERFACE_INCLUDE_DIRECTORIES "${CAPSTONE_ROOT}/include")
+else()
+  include(FetchContent)
+  set(CAPSTONE_ARCHS "arm" CACHE STRING "" FORCE)
+  set(CAPSTONE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  set(CAPSTONE_BUILD_CSTOOL OFF CACHE BOOL "" FORCE)
+  set(CAPSTONE_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+  FetchContent_Declare(capstone GIT_REPOSITORY https://github.com/capstone-engine/capstone.git GIT_TAG 5.0.3)
+  FetchContent_MakeAvailable(capstone)
+endif()
+if(MEGRECOMP_BUILD_LIFTER)
+  add_executable(megrecomp-lift lifter/main.cpp lifter/macho.h)
+  target_link_libraries(megrecomp-lift PRIVATE capstone)
+endif()
+
+# ---- generated code, built once and shared ------------------------------------------------
+# Usage: megrecomp-lift ... --out gen   then   cmake -DMEGRECOMP_GEN_DIR=gen ..
+if(MEGRECOMP_GEN_DIR)
+  file(GLOB GEN_SRC "${MEGRECOMP_GEN_DIR}/lifted_*.cpp")
+  add_library(lifted OBJECT ${GEN_SRC})
+  target_include_directories(lifted PRIVATE "${MEGRECOMP_GEN_DIR}")
+  target_link_libraries(lifted PRIVATE megrt)
+  if(MSVC)
+    target_compile_options(lifted PRIVATE /w /bigobj)
+  else()
+    target_compile_options(lifted PRIVATE -w -O1 -ffp-contract=off)   # no FMA contraction: VFP rounds each op separately
+  endif()
+
+  # differential-test harness: lifted code vs. reference emulator
+  add_executable(megrecomp-difftest tests/harness.cpp $<TARGET_OBJECTS:lifted>)
+  target_include_directories(megrecomp-difftest PRIVATE "${MEGRECOMP_GEN_DIR}" lifter)
+  target_link_libraries(megrecomp-difftest PRIVATE megrt)
+
+  # full runner: boots the recompiled game
+  add_executable(megrecomp-run runner/main.cpp runner/loader.cpp runner/hle_libc.cpp runner/hle_objc.cpp runner/hle_uikit.cpp runner/gl_backend.cpp runner/al_backend.cpp runner/zlib_backend.cpp runner/coreaudio_backend.cpp runner/audio_decoder_ffmpeg.cpp runner/video_player.cpp runner/hle_cf.cpp runner/hle_unwind.cpp runner/nib_loader.cpp runner/ui_controls.cpp runner/input.cpp runner/platform_win.cpp $<TARGET_OBJECTS:lifted>)
+  target_include_directories(megrecomp-run PRIVATE "${MEGRECOMP_GEN_DIR}" lifter runner)
+  # SDL2 provides the window, the GL context and (later) input. Use the system package if present, else build it from source.
+  find_package(SDL2 CONFIG QUIET)
+  if(NOT SDL2_FOUND)
+    include(FetchContent)
+    set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(SDL2 GIT_REPOSITORY https://github.com/libsdl-org/SDL.git GIT_TAG release-2.30.9)
+    FetchContent_MakeAvailable(SDL2)
+  endif()
+  find_package(ZLIB QUIET)
+  if(NOT ZLIB_FOUND)
+    include(FetchContent)
+    FetchContent_Declare(zlib GIT_REPOSITORY https://github.com/madler/zlib.git GIT_TAG v1.3.1)
+    FetchContent_MakeAvailable(zlib)
+    target_link_libraries(megrecomp-run PRIVATE zlibstatic)
+    target_include_directories(megrecomp-run PRIVATE ${zlib_SOURCE_DIR} ${zlib_BINARY_DIR})
+  else()
+    target_link_libraries(megrecomp-run PRIVATE ZLIB::ZLIB)
+  endif()
+  target_link_libraries(megrecomp-run PRIVATE megrt)
+  if(TARGET SDL2::SDL2)
+    target_link_libraries(megrecomp-run PRIVATE SDL2::SDL2)
+  else()
+    target_link_libraries(megrecomp-run PRIVATE SDL2)
+  endif()
+  # FFmpeg (libavcodec + libavutil) decodes the AAC music (and later the H.264 cutscenes). Optional: without it the game runs with silent music.
+  # Linux/macOS: found through pkg-config. Windows: pass -DFFMPEG_ROOT=<dir with include/ and lib/> (e.g. a "shared" FFmpeg build; ship its DLLs).
+  # FFMPEG_ROOT wins when given (always the case for a cross build: pkg-config would find the build machine's FFmpeg).
+  if(FFMPEG_ROOT)
+    find_library(AVCODEC_LIB NAMES avcodec libavcodec.dll.a PATHS "${FFMPEG_ROOT}/lib" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+    find_library(AVUTIL_LIB NAMES avutil libavutil.dll.a PATHS "${FFMPEG_ROOT}/lib" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+    find_library(AVFORMAT_LIB NAMES avformat libavformat.dll.a PATHS "${FFMPEG_ROOT}/lib" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+    if(NOT AVCODEC_LIB OR NOT AVUTIL_LIB OR NOT AVFORMAT_LIB)
+      message(FATAL_ERROR "FFMPEG_ROOT=${FFMPEG_ROOT}: libavformat/libavcodec/libavutil not found in its lib/")
+    endif()
+    target_include_directories(megrecomp-run PRIVATE "${FFMPEG_ROOT}/include")
+    target_link_libraries(megrecomp-run PRIVATE ${AVFORMAT_LIB} ${AVCODEC_LIB} ${AVUTIL_LIB})
+    target_compile_definitions(megrecomp-run PRIVATE MEG_HAVE_FFMPEG)
+  else()
+    find_package(PkgConfig QUIET)
+    if(PKG_CONFIG_FOUND)
+      pkg_check_modules(FFMPEG IMPORTED_TARGET libavformat libavcodec libavutil)
+    endif()
+    if(FFMPEG_FOUND)
+      target_link_libraries(megrecomp-run PRIVATE PkgConfig::FFMPEG)
+      target_compile_definitions(megrecomp-run PRIVATE MEG_HAVE_FFMPEG)
+    else()
+      message(WARNING "FFmpeg (libavcodec/libavutil) not found: music will be silent. Install libavcodec-dev libavutil-dev or set FFMPEG_ROOT.")
+    endif()
+  endif()
+  if(NOT WIN32)
+    set_target_properties(megrecomp-run PROPERTIES ENABLE_EXPORTS ON)   # -rdynamic: backtraces show fn_XXXXXXXX names
+  endif()
+  if(MINGW)
+    target_compile_options(megrecomp-run PRIVATE -Wno-format)            # %llu etc. are fine with the UCRT/MSVCRT printf MinGW uses here
+  endif()
+endif()

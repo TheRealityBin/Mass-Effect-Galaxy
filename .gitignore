@@ -1,0 +1,31 @@
+# Build and work directories (tools/rebuild.sh WORKDIR, CMake builds)
+/build*/
+/megwork/
+/work/
+/gen/
+/data/
+/dist-win/
+/windeps/
+/capstone/
+CMakeCache.txt
+CMakeFiles/
+
+# Never commit the game or anything derived from it
+*.ipa
+Payload/
+MEGalaxy.app/
+lifted_*.cpp
+lifted_table.cpp
+lifted.h
+lift_report.csv
+function_manifest.csv
+imports.csv
+
+# Run output
+/docs_*/
+/saves/
+/frames/
+*.ppm
+*.log
+__pycache__/
+*.pyc
